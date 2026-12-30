@@ -41,6 +41,18 @@ P = dict(
     hess=14,       # (5) prag Hessian filtra za doline; 255 = isključeno
     hscales=4,      # (5) skala Hessian filtra
     ws="auto",
+    wsd="dist",       # kod ws="auto": režim za rijetke slike ("dist", "color", "tree")
+    wsc="color",      # kod ws="auto": režim za guste slike
+    tlev=20,          # (tree) broj nivoa praga svjetline
+    tstep=3.0,        # (tree) korak praga svjetline
+    tdelta=0.02,      # (tree) potrebno poboljšanje solidnosti za dijeljenje
+    tseed=150,        # (tree) najmanja površina zrna-sjemena
+    combo=2,          # 2 = za svaku komponentu bira najbolju od više podjela (po konveksnosti); 0 = jedna podjela
+    cdelta=-0.05,     # (combo) tdelta za podjelu iz stabla
+    cseed=300,        # (combo) tseed za podjelu iz stabla
+    extra=(("color", {"h": 60}),),  # (combo=2) dodatni kandidati: ((ws, {parametri}), ...)
+    ebias=-0.005,      # prednost dodatnih kandidata
+    cbias=-0.02,        # (combo=2) prednost podjele iz stabla (negativno = manje preferirana)
     wcov=0.43,        # (7) kod ws="auto": gušće slike (veći udio bakra) koriste "color", rjeđe "dist"
     hd=25,          # (7) h za "dist" režim       # (6) "color" ili "dist": po čemu se računa watershed
     a_size=61,        # prozor lokalnog praga (neparan)
@@ -186,7 +198,6 @@ def merge_regions(lab, mask, dist, smooth, limit):
             i = parent[i]
         return i
 
-    joined = np.zeros_like(mask)
     for k in np.flatnonzero(score > limit):
         ra, rb = root(a[k]), root(b[k])
         if ra != rb:
@@ -258,14 +269,80 @@ def merge_cracks(lab, crack, flat, p):
     return out
 
 
+def tree_seeds(mask, flat, p):
+    """Sjemena iz stabla komponenti: prag svjetline se postepeno diže, a komponenta
+    se dijeli samo ako joj se time poveća konveksnost (solidnost) za bar tdelta."""
+    seeds = np.zeros(mask.shape, np.int32)
+    inside = mask > 0
+    if not inside.any():
+        return seeds
+    base = float(np.percentile(flat[inside], 2))
+    minseed = p["tseed"]
+    nid = [1]
+
+    def comps(binm):
+        n, lab, st, _ = cv2.connectedComponentsWithStats(binm, connectivity=8)
+        sol = np.ones(n)
+        pts = {}
+        cs, _ = cv2.findContours(binm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cs:
+            x, y = c[0][0]
+            l = int(lab[y, x])
+            if l == 0 or st[l, cv2.CC_STAT_AREA] < minseed:
+                continue
+            pts[l] = (y, x)
+            hull = cv2.convexHull(c)
+            ha = cv2.contourArea(hull) + 0.5 * cv2.arcLength(hull, True) + 1
+            sol[l] = min(st[l, cv2.CC_STAT_AREA] / ha, 1.0)
+        return lab, st, sol, pts
+
+    def region(lab, st, l):
+        x, y, w, h = st[l, 0], st[l, 1], st[l, 2], st[l, 3]
+        return (y, x, lab[y:y + h, x:x + w] == l)
+
+    def paint(r):
+        y, x, m = r
+        seeds[y:y + m.shape[0], x:x + m.shape[1]][m] = nid[0]
+        nid[0] += 1
+
+    lab, st, sol, pts = comps(mask)
+    active = {l: [sol[l], region(lab, st, l)] for l in pts}
+    prev = lab
+    for k in range(1, int(p["tlev"]) + 1):
+        if not active:
+            break
+        binm = ((flat > base + k * p["tstep"]) & inside).astype(np.uint8)
+        lab, st, sol, pts = comps(binm)
+        kids = {}
+        for l, (y, x) in pts.items():
+            par = int(prev[y, x])
+            if par in active:
+                kids.setdefault(par, []).append(l)
+        nxt = {}
+        for par, chain in active.items():
+            ch = kids.get(par, [])
+            if not ch:
+                paint(chain[1])
+            elif len(ch) == 1:
+                nxt[ch[0]] = chain
+            else:
+                ar = np.array([st[c, cv2.CC_STAT_AREA] for c in ch], float)
+                avg = float((ar * sol[ch]).sum() / ar.sum())
+                if avg > chain[0] + p["tdelta"]:
+                    for c in ch:
+                        nxt[c] = [sol[c], region(lab, st, c)]
+                else:
+                    paint(chain[1])
+        active, prev = nxt, lab
+    for chain in active.values():
+        paint(chain[1])
+    return seeds
+
+
 def split_nonconvex(lab, p):
     """Dijeli regione niske solidnosti (spojena zrna) distance-transform watershedom."""
     out = lab.copy()
     nxt = int(lab.max()) + 1
-    objs = cv2.findContours  # samo da je jasno da koristimo OpenCV
-    ids = np.unique(lab)
-    ids = ids[ids > 0]
-    boxes = {}
     ys, xs = np.nonzero(lab)
     v = lab[ys, xs]
     order = np.argsort(v, kind="stable")
@@ -297,14 +374,76 @@ def split_nonconvex(lab, p):
     return out
 
 
+def region_solidity(lab, min_area):
+    """Površina i solidnost svakog regiona: {oznaka: (površina, solidnost)}."""
+    out = {}
+    ys, xs = np.nonzero(lab)
+    v = lab[ys, xs]
+    order = np.argsort(v, kind="stable")
+    ys, xs, v = ys[order], xs[order], v[order]
+    starts = np.flatnonzero(np.r_[True, v[1:] != v[:-1]])
+    for a, b in zip(starts, np.r_[starts[1:], v.size]):
+        if b - a < min_area:
+            continue
+        hull = cv2.convexHull(np.column_stack((xs[a:b], ys[a:b])).astype(np.int32))
+        ha = cv2.contourArea(hull) + 0.5 * cv2.arcLength(hull, True) + 1
+        out[int(v[a])] = (b - a, min((b - a) / ha, 1.0))
+    return out
+
+
+def combine_n(labs, biases, p):
+    """Za svaku povezanu komponentu bira podjelu (od više kandidata) s najkonveksnijim regionima."""
+    union = np.zeros(labs[0].shape, bool)
+    for l in labs:
+        union |= l > 0
+    n, comp = cv2.connectedComponents(union.astype(np.uint8))
+    quality = []
+    for lab in labs:
+        info = region_solidity(lab, p["min_area"])
+        tot, wsum = np.zeros(n), np.zeros(n)
+        ys, xs = np.nonzero(lab)
+        v = lab[ys, xs]
+        order = np.argsort(v, kind="stable")
+        v, ys, xs = v[order], ys[order], xs[order]
+        for a in np.flatnonzero(np.r_[True, v[1:] != v[:-1]]):
+            l = int(v[a])
+            if l in info:
+                c = comp[ys[a], xs[a]]
+                tot[c] += info[l][0] * info[l][1]
+                wsum[c] += info[l][0]
+        quality.append(tot / np.maximum(wsum, 1))
+    best = np.argmax(np.array(quality) + np.array(biases)[:, None], axis=0)
+    out = np.zeros(labs[0].shape, np.int32)
+    off = 0
+    for k, lab in enumerate(labs):
+        sel = (best[comp] == k) & (comp > 0) & (lab > 0)
+        out[sel] = lab[sel] + off
+        off += int(lab.max()) + 1
+    return out
+
+
 def segment(img, p=P):
+    if p["combo"] == 2:
+        base_p = dict(p, combo=0)
+        labs = [segment_one(img, dict(base_p, ws="dist")),
+                segment_one(img, dict(base_p, ws="color")),
+                segment_one(img, dict(base_p, ws="tree", tdelta=p["cdelta"], tseed=p["cseed"]))]
+        biases = [0.0, 0.0, p["cbias"]]
+        for ws_, over in p["extra"]:
+            labs.append(segment_one(img, dict(base_p, ws=ws_, **over)))
+            biases.append(p["ebias"])
+        return combine_n(labs, biases, p)
+    return segment_one(img, p)
+
+
+def segment_one(img, p=P):
     mask, smooth, base, flat = foreground(img, p)
     dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
     mode = p["ws"]
     if mode == "auto":
-        mode = "color" if (mask > 0).mean() > p["wcov"] else "dist"
+        mode = p["wsc"] if (mask > 0).mean() > p["wcov"] else p["wsd"]
     p = dict(p, ws=mode, h=p["h"] if mode == "color" else p["hd"])
-    seeds = h_maxima_markers(dist, p["h"])
+    seeds = tree_seeds(mask, flat, p) if mode == "tree" else h_maxima_markers(dist, p["h"])
     if p["big"] < 1e9:
         nc, cl, st, _ = cv2.connectedComponentsWithStats(mask)
         isbig = st[:, cv2.CC_STAT_AREA] > p["big"]
@@ -340,7 +479,6 @@ def segment(img, p=P):
 
 def particles(labels, p=P):
     rows, contours = [], []
-    ids, counts = np.unique(labels, return_counts=True)
     # granične kutije svih oznaka u jednom prolazu
     ys, xs = np.nonzero(labels)
     v = labels[ys, xs]
